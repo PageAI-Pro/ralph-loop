@@ -75,6 +75,8 @@ npx @pageai/ralph-loop
 
 It asks a few quick questions: where your code lives, your dev server URL and which agent you use.
 
+It also plays a few short, quiet sounds (never in CI or over SSH). To turn them off, run `npx @pageai/ralph-loop --no-sound` or set `RALPH_NO_SOUND=1`.
+
 ### 2️⃣ Step 2: Create a PRD + task list
 
 Describe what you want to build, and the `prd-creator` skill turns it into a plan (PRD) and a task list. Do this in your usual agent (Claude Code, Cursor…), not in Ralph. Open the agent in your project, **switch to plan mode** and paste a prompt like this:
@@ -125,14 +127,14 @@ Each task is one small feature that works end to end, with its own tests. Anythi
 
 Ralph runs your agent in a Docker sandbox, so it can work unattended without touching the rest of your machine.
 
-**1. Install `sbx` and sign in to Docker** (one time)
+**1. Install `sbx` (and `jq`) and sign in to Docker** (one time)
 
 ```bash
 # macOS
-brew trust docker/tap && brew install docker/tap/sbx
+brew trust docker/tap && brew install docker/tap/sbx jq
 
 # Linux (Ubuntu)
-curl -fsSL https://get.docker.com | sudo REPO_ONLY=1 sh && sudo apt install docker-sbx
+curl -fsSL https://get.docker.com | sudo REPO_ONLY=1 sh && sudo apt install docker-sbx jq
 
 # Windows (PowerShell)
 winget install -h Docker.sbx
@@ -204,6 +206,12 @@ Each round, Ralph picks one task, builds it, tests it and commits it. You can le
 ./ralph.sh --print-name
 ./ralph.sh --print-name --agent codex
 
+# Give the sandbox more memory or CPUs (applies when Ralph creates it)
+./ralph.sh --memory 12g --cpus 10
+
+# Stop once N high-impact decisions await review in .agent/DECISIONS.md (default 3, 0 = off)
+./ralph.sh --max-open-decisions 5
+
 # Pass extra options to the selected agent
 ./ralph.sh --agent codex -- --model gpt-5.5
 ./ralph.sh -a gemini -- --model pro
@@ -213,6 +221,14 @@ Each round, Ralph picks one task, builds it, tests it and commits it. You can le
 ```
 
 > NB: you might need to run `chmod +x ralph.sh` to make the script executable.
+
+> `--memory` and `--cpus` only take effect when the sandbox is created. To resize an existing one, `sbx rm <name>` it first (`./ralph.sh --print-name` prints the name).
+
+### Between iterations
+
+- **Failed iterations.** If the agent exits non-zero before finishing its final message (for example killed by a signal), Ralph marks the iteration `✗`, shows the last lines of output and any commits it made, and moves on. After 3 failed iterations in a row that landed no commits it stops (`RALPH_MAX_FAILED_ITERATIONS=N` changes the limit, `0` turns it off).
+- **Cleanup hook.** If `.agent/hooks/after-iteration.sh` exists, Ralph runs it inside the sandbox after every iteration (60 s limit). Use it to stop leftover dev servers and browsers; keep databases running. The installer seeds `after-iteration.sh.example`; rename it to enable.
+- **Decisions.** The agent records judgment calls in `.agent/DECISIONS.md` instead of stopping to ask, and uses `DECIDE` only for course-changing choices. Ralph stops when unticked `high` entries reach `--max-open-decisions`.
 
 > The default "mode" is "implementation". Depending on your use case, you might want to change `.agent/PROMPT.md` to a different mode, e.g. "refactor", "review", "test" etc.
 
@@ -302,6 +318,8 @@ Ralph uses semantic tags to communicate status:
 - `<promise>BLOCKED:reason</promise>` - Agent needs human help
 - `<promise>DECIDE:question</promise>` - Agent needs a decision
 
+Ralph reads these tags only from the end of the agent's final message, so a tag that shows up in tool output (for example when the agent reads `PROMPT.md`) never stops the loop. Claude's final message is read exactly. Other agents don't report a separate final message, so Ralph uses the last tag in the last 20 lines of their output instead.
+
 ### Exit Codes
 
 | Code | Meaning                        |
@@ -309,13 +327,20 @@ Ralph uses semantic tags to communicate status:
 | 0    | COMPLETE - All tasks finished  |
 | 1    | MAX_ITERATIONS - Reached limit |
 | 2    | BLOCKED - Needs human help     |
-| 3    | DECIDE - Needs human decision  |
+| 3    | DECIDE - Needs human decision (or decisions to review) |
+| 4    | DOCKER_ERROR - Docker daemon not ready |
+| 5    | AUTH_ERROR - Agent not logged in inside the sandbox |
+| 6    | SBX_MISSING - `sbx` CLI not installed |
+| 7    | AGENT_FAILED - Agent failed several iterations in a row |
 
 ## Structure
 
 ```
 .agent/
-├── PROMPT.md           # Prompt sent to Agent each iteration
+├── PROMPT.md           # Instructions the agent reads each iteration
+├── DECISIONS.md        # Judgment calls the agent made, for review (seeded on install, never overwritten)
+├── hooks/
+│   └── after-iteration.sh # Cleanup run inside the sandbox between iterations (seeded as .example)
 ├── STRUCTURE.md        # Directory map, one line per entry (seeded on install, never overwritten)
 ├── tasks.json          # Task lookup table (required; seeded on install, never overwritten)
 ├── tasks/              # Individual task specs (TASK-{ID}.json)
@@ -574,7 +599,7 @@ cd /path/to/your/project # this is the same path as the path in the root machine
 claude # or codex, copilot, cursor, gemini, opencode
 ```
 
-Re-running `./ralph.sh`, `./ralph.sh --login`, or `./ralph.sh --ports` is safe at any point — Ralph probes `sbx ls` and emits `sbx run --name ... <agent> .` only when the sandbox doesn't exist yet, and `sbx run <sandbox-name>` to reattach afterwards. The first form is create-only and would otherwise error with `--name can only be used when creating a new sandbox`. See the [sandbox debugging guide](https://ralphloop.sh/blog/debug-inside-an-agent-sandbox/#reattach-a-stopped-sandbox-with-sbx-run) for the full lifecycle.
+Re-running `./ralph.sh`, `./ralph.sh --login`, or `./ralph.sh --ports` is safe at any point. With sbx 0.33 or newer, Ralph always uses `sbx run --name <sandbox-name> <agent> .`, which creates the sandbox the first time and re-enters it after that. Older sbx releases only accept `--name` when creating, so on those Ralph checks `sbx ls` and uses `sbx run <sandbox-name>` once the sandbox exists. sbx 0.33 deprecated that positional form, so update sbx if it warns about it. See the [sandbox debugging guide](https://ralphloop.sh/blog/debug-inside-an-agent-sandbox/#reattach-a-stopped-sandbox-with-sbx-run) for the full lifecycle.
 
 ### Allowing network access
 
